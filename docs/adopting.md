@@ -1,0 +1,58 @@
+# Adding agent-surface to an app
+
+The [counter example](../examples/counter.rs) is a whole app in about 100 lines. These are the steps.
+
+## 1. List the commands
+
+```rust
+Command::new("recycle", Level::Destructive, "Move files to the Recycle Bin.")
+    .arg("paths", Kind::Texts { items: 200, max: 4096 }, "Full paths.")
+    .dry_run()
+    .undoable()
+```
+
+Pick the level by the worst thing the command can do. If it depends on the values, use `Host::check`.
+
+`state` and `changes` are always there. Add an `undo` command if you say things can be undone.
+
+## 2. Implement `Host`
+
+- `state` returns what an agent may know: what's open, what's selected.
+- `check` looks at a call before it runs. Return `Ask` or `Refuse` when a value needs it. It runs again after the person said yes, because things may have changed.
+- `run` does it. When `call.dry_run` is set, say what would happen and change nothing.
+
+Hand slow work to your own worker and return at once. `run` is on your app's thread.
+
+## 3. Build it, and poll
+
+```rust
+let surface = Surface::builder("trees", VERSION, "A file explorer.")
+    .commands(commands())
+    .redact(my_redaction)
+    .wake(move || ctx.request_repaint())
+    .build();
+// every frame:
+surface.poll(&mut app);
+```
+
+## 4. Draw the questions
+
+`surface.asks()` lists what needs an answer. Show the client's name, what it wants and the values, as plain text: they come from an agent. Then call `surface.answer(id, yes)`.
+
+Don't make "yes" the default button, and don't accept a key press that was meant for something else.
+
+## 5. Let clients in
+
+The person allows a client in your settings (`Clients::allow`). `Server::start` runs the local API. Keep it off until the person turns it on.
+
+For MCP, start your own program with a flag and call `mcp::serve` with a `Remote`. If your app already has an MCP server, mount `mcp::tools` and `mcp::call` on it.
+
+## 6. Test it
+
+```rust
+assert_eq!(agent_surface::conform::check(surface.manifest()), Vec::<String>::new());
+```
+
+This fails when a command has no description, doesn't say whether it can be undone, or is destructive without a dry run.
+
+Call `surface.user_did` when the person does the same things by hand. Then the change log tells the whole story.
