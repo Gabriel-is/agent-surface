@@ -30,6 +30,8 @@ const MAX_CONNECTIONS: usize = 64;
 /// Requests of one client that may wait at the same time; more are answered
 /// at once.
 const MAX_WAITS: usize = 8;
+/// How often the list of clients is looked at.
+const REREAD: Duration = Duration::from_secs(1);
 /// A whole request has to arrive within this.
 const READ_TIME: Duration = Duration::from_secs(10);
 
@@ -115,7 +117,11 @@ impl Clients {
     /// Change what the file says now, not what it said when this was loaded.
     fn change(&mut self, f: impl FnOnce(&mut Vec<Allowed>)) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("clients.lock"))?;
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let lock = o.open(self.dir.join("clients.lock"))?;
         lock.lock()?;
         let mut list = read_clients(&self.dir)?;
         f(&mut list);
@@ -205,7 +211,20 @@ impl Server {
                 let _ = std::thread::Builder::new().name("agent-surface-call".into()).spawn(move || serve(&held.0, c));
             }
         })?;
+        // Clients are also dropped when nobody asks anything.
+        let s = Arc::downgrade(&shared);
+        std::thread::Builder::new().name("agent-surface-clients".into()).spawn(move || loop {
+            std::thread::sleep(REREAD);
+            let Some(s) = s.upgrade().filter(|s| !s.stop.load(Ordering::Acquire)) else { break };
+            let _ = s.reread(&mut s.known.lock().unwrap_or_else(|e| e.into_inner()));
+        })?;
         Ok(Server { shared, file })
+    }
+
+    /// Look at the list of clients now. It's looked at every second anyway;
+    /// this is for right after the person changed it.
+    pub fn refresh(&self) {
+        let _ = self.shared.reread(&mut self.shared.known.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     pub fn port(&self) -> u16 {
@@ -214,16 +233,29 @@ impl Server {
 }
 
 impl Shared {
-    /// Who has this token, by the file as it is now.
-    fn who(&self, token: &str) -> std::io::Result<Option<Client>> {
-        let now = read_clients(&self.dir)?;
-        // Looks at all of them, whichever matches.
-        let found = now.iter().fold(None, |f, a| if is_key(&a.token) && same(&a.token, token) { Some(a.client.clone()) } else { f });
-        let before = std::mem::replace(&mut *self.known.lock().unwrap_or_else(|e| e.into_inner()), now.clone());
-        for old in before.iter().filter(|b| !now.iter().any(|n| n.token == b.token)) {
-            self.surface.drop_client(&old.client.name);
+    /// Who has this token, by the file as it is now; then `f`, before anyone
+    /// can be dropped again. So a call is either refused here, or there to be
+    /// dropped later.
+    fn who<R>(&self, token: &str, f: impl FnOnce(&Client) -> R) -> Result<R, (u16, Value)> {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::Acquire) {
+            return Err((503, problem("closed", "The app no longer takes calls.")));
         }
-        Ok(found)
+        self.reread(&mut known).map_err(|_| (503, problem("no_clients", "The list of allowed clients can't be read.")))?;
+        // Looks at all of them, whichever matches.
+        let found = known.iter().fold(None, |f, a| if is_key(&a.token) && same(&a.token, token) { Some(&a.client) } else { f });
+        found.map(f).ok_or_else(|| (401, problem("no_token", "A token from the app is needed.")))
+    }
+
+    /// Drop the clients that are gone from the file.
+    fn reread(&self, known: &mut Vec<Allowed>) -> std::io::Result<()> {
+        let now = read_clients(&self.dir)?;
+        for old in std::mem::replace(known, now) {
+            if !known.iter().any(|n| n.token == old.token) {
+                self.surface.drop_client(&old.client.name);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -263,7 +295,14 @@ impl Drop for Open {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        {
+            // Whatever still waits is refused, and no new call gets in.
+            let known = self.shared.known.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.stop.store(true, Ordering::Release);
+            for a in known.iter() {
+                self.shared.surface.drop_client(&a.client.name);
+            }
+        }
         // Wakes the thread waiting for a connection.
         let _ = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.shared.port).into(), Duration::from_millis(200));
         // Only our own: another copy of the app may have started since.
@@ -394,10 +433,14 @@ fn answer(s: &Shared, r: &Request) -> (u16, Value) {
         };
     }
     let token = r.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).unwrap_or_default();
-    let client = match s.who(token) {
-        Ok(Some(c)) => c,
-        Ok(None) => return (401, problem("no_token", "A token from the app is needed.")),
-        Err(_) => return (503, problem("no_clients", "The list of allowed clients can't be read.")),
+    let client = match s.who(token, Client::clone) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // Whoever was dropped while it waited gets nothing.
+    let waited = |v: Value| match s.who(token, |_| ()) {
+        Ok(()) => (200, v),
+        Err(e) => e,
     };
     let waits = |d: Duration| Wait::new(s, &client.name, d);
     match (r.method.as_str(), r.path.as_str()) {
@@ -405,21 +448,25 @@ fn answer(s: &Shared, r: &Request) -> (u16, Value) {
         ("GET", "/events") => match r.param("since").map(str::parse).transpose() {
             Ok(since) => {
                 let (_held, wait) = waits(r.wait());
-                (200, s.surface.events(since, wait))
+                waited(s.surface.events(since, wait))
             }
             Err(_) => (400, problem("bad_request", "since is a number.")),
         },
         ("GET", "/result") => match r.param("ticket").and_then(|v| v.parse().ok()) {
             Some(t) => {
                 let (_held, wait) = waits(r.wait());
-                (200, s.surface.result(&client, t, wait).to_json())
+                waited(s.surface.result(&client, t, wait).to_json())
             }
             None => (400, problem("bad_request", "A ticket is a number.")),
         },
         ("POST", "/do") => match serde_json::from_slice::<Do>(&r.body) {
             Ok(d) => {
                 let (_held, wait) = waits(Duration::from_millis(d.wait_ms));
-                (200, s.surface.call(&client, &d.command, d.args, d.dry_run, wait).to_json())
+                match s.who(token, |c| s.surface.submit(c, &d.command, d.args, d.dry_run)) {
+                    Ok(Ok(ticket)) => waited(s.surface.result(&client, ticket, wait).to_json()),
+                    Ok(Err(reply)) => (200, reply.to_json()),
+                    Err(e) => e,
+                }
             }
             Err(_) => (400, problem("bad_request", "Send JSON with command, args, dry_run and wait_ms.")),
         },

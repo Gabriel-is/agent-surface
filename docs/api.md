@@ -30,7 +30,7 @@ A wait is never longer than 25 seconds; ask again. When one client has more than
 | `unknown_ticket` | there is nothing under it: wrong, too old, or from before the app restarted |
 | `failed` | something broke in the app; look at the state before trying again |
 
-An app adds its own codes. An answer can be read again for 10 minutes.
+An app adds its own codes. An answer can be read again for 10 minutes, as long as the client gets no more than 32 newer ones.
 
 These all come with HTTP status 200. A problem with the request itself has another status:
 
@@ -40,7 +40,7 @@ These all come with HTTP status 200. A problem with the request itself has anoth
 | 401 | `no_token` | the token isn't allowed (any more) |
 | 403 | `not_local` | it came from a web page, or was meant for another host |
 | 404 | `not_found` | there is nothing at that address |
-| 503 | `no_clients` | `clients.json` can't be read |
+| 503 | `no_clients`, `closed` | `clients.json` can't be read, or the app stopped taking calls |
 
 ## Events
 

@@ -17,7 +17,7 @@ It draws nothing and needs no async runtime, so it fits an app you already have.
 | --- | --- | --- |
 | `Read` | looking | runs |
 | `Change` | easy to put back | runs, and is logged |
-| `Destructive` | can lose something | the app asks the person first, every time |
+| `Destructive` | can lose something | the app asks the person first, every time (a dry run changes nothing, so it doesn't ask) |
 | `UserOnly` | never an agent's business | listed, always refused |
 
 - **Only the app can answer its own questions.** No endpoint, tool or command does.

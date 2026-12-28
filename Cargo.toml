@@ -2,6 +2,7 @@
 name = "agent-surface"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "AGPL-3.0-only"
 description = "Let people and AI agents drive the same native app through one list of commands"
 repository = "https://github.com/Gabriel-is/agent-surface"

@@ -70,12 +70,19 @@ impl Layout {
 
     /// Make any layout usable: panels that don't exist, are there twice or are
     /// in the wrong region go, missing ones come back, sizes stay in range.
-    pub fn normalize(&mut self, panels: &[Panel]) {
+    /// The answer says what had to go: after loading a file, tell the person,
+    /// since the next save writes the file without it.
+    pub fn normalize(&mut self, panels: &[Panel]) -> Vec<String> {
+        let mut gone = Vec::new();
         let mut seen = Vec::new();
         for (region, slots) in &mut self.regions {
             slots.retain_mut(|s| {
-                let Some(p) = panels.iter().find(|p| p.id == s.panel) else { return false };
+                let Some(p) = panels.iter().find(|p| p.id == s.panel) else {
+                    gone.push(format!("there is no panel {:?}", s.panel));
+                    return false;
+                };
                 if !p.regions.contains(region) || seen.contains(&s.panel) {
+                    gone.push(format!("{:?} can't be in {region:?}, or is there twice", s.panel));
                     return false;
                 }
                 seen.push(s.panel.clone());
@@ -90,6 +97,7 @@ impl Layout {
             }
         }
         self.regions.retain(|_, s| !s.is_empty());
+        gone
     }
 
     fn at(&self, panel: &str) -> Option<(String, usize)> {

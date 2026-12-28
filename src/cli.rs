@@ -14,6 +14,8 @@ use serde_json::{json, Map, Value};
 use crate::command::{Command, Kind, Level};
 use crate::surface::{Dispatch, Reply, MAX_WAIT};
 
+/// Between two requests, in case the app answers at once instead of waiting.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 const HELP: &str = "list                         every command\ndo <command> [name=value]    run one; repeat a name for a list; --dry-run to only look\nevents                       print what happens, until stopped";
 
 /// Turn `name=value` words into arguments, by the command's own kinds.
@@ -86,6 +88,7 @@ fn go(d: &dyn Dispatch, words: &[String], out: &mut dyn Write) -> Result<bool, S
             let (args, dry) = parse_args(c, &words[2..])?;
             let mut r = d.call(name, args, dry, MAX_WAIT)?;
             while let Reply::Waiting { ticket, .. } = r {
+                std::thread::sleep(PAUSE);
                 r = d.result(ticket, MAX_WAIT)?;
             }
             let ok = matches!(r, Reply::Done(_));
@@ -100,6 +103,7 @@ fn go(d: &dyn Dispatch, words: &[String], out: &mut dyn Write) -> Result<bool, S
                     writeln!(out, "{e}").and_then(|_| out.flush()).map_err(io)?;
                 }
                 since = v["next"].as_u64();
+                std::thread::sleep(PAUSE);
             }
         }
         _ => Err(HELP.into()),

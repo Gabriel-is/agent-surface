@@ -24,14 +24,17 @@ pub struct Watched<T> {
     path: PathBuf,
     pub value: T,
     bytes: Option<Vec<u8>>,
+    /// What's wrong with the text in `bytes`.
     broken: Option<String>,
+    /// Why the last look couldn't read the file: that passes by itself.
+    unreadable: Option<String>,
     looked: Instant,
 }
 
 impl<T: Serialize + DeserializeOwned> Watched<T> {
     /// Read `path`, or start from `default` when there's no file.
     pub fn open(path: &Path, default: T) -> (Watched<T>, Change) {
-        let mut w = Watched { path: path.into(), value: default, bytes: None, broken: None, looked: Instant::now() };
+        let mut w = Watched { path: path.into(), value: default, bytes: None, broken: None, unreadable: None, looked: Instant::now() };
         let c = w.look();
         (w, c)
     }
@@ -50,8 +53,13 @@ impl<T: Serialize + DeserializeOwned> Watched<T> {
             Ok(t) => t,
             // Missing (an editor may be saving it right now): keep what we have.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Change::None,
-            Err(e) => return self.broke(e.to_string()),
+            // Another program has it open, most likely. Said once.
+            Err(e) => {
+                let why = Some(e.to_string());
+                return if self.unreadable == why { Change::None } else { self.unreadable = why; Change::Broken(e.to_string()) };
+            }
         };
+        self.unreadable = None;
         if self.bytes.as_ref() == Some(&bytes) {
             return Change::None;
         }
@@ -68,17 +76,11 @@ impl<T: Serialize + DeserializeOwned> Watched<T> {
                 self.value = v;
                 Change::Loaded
             }
-            Err(e) => self.broke(e),
+            Err(e) => {
+                self.broken = Some(e.clone());
+                Change::Broken(e)
+            }
         }
-    }
-
-    /// Said once for each problem.
-    fn broke(&mut self, why: String) -> Change {
-        if self.broken.as_ref() == Some(&why) {
-            return Change::None;
-        }
-        self.broken = Some(why.clone());
-        Change::Broken(why)
     }
 
     /// Why the file can't be used right now, if it can't.

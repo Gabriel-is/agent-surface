@@ -44,13 +44,13 @@ fn any_file_becomes_a_usable_layout() {
     l.regions.insert("left".into(), vec![slot("gone", false, None), slot("files", true, None), slot("places", false, Some(f32::NAN)), slot("places", false, None)]);
     l.regions.insert("center".into(), vec![slot("files", true, None)]);
     l.regions.insert("ceiling".into(), vec![slot("preview", false, None)]);
-    l.normalize(&p);
+    assert_eq!(l.normalize(&p).len(), 4, "gone, files, places twice, preview on the ceiling");
     assert_eq!((order(&l, "left"), order(&l, "center"), order(&l, "right")), (vec!["places".into()], vec!["files".into()], vec!["preview".into()]));
     assert_eq!(l.slot("places").unwrap().size, Some(200.0));
     assert!(!l.slot("files").unwrap().hidden, "it can't be hidden");
     assert!(!l.regions.contains_key("ceiling"));
     let again = l.clone();
-    l.normalize(&p);
+    assert!(l.normalize(&p).is_empty());
     assert_eq!(l, again);
 }
 
@@ -77,6 +77,16 @@ fn edits_to_the_file_show_up_and_broken_ones_do_no_harm() {
     assert!(w.save().is_err());
     assert_eq!(w.look(), Change::Loaded);
     assert_eq!(w.value.slot("places").unwrap().size, Some(250.0));
+    // Unreadable for a moment (here: a folder in its place): that passes.
+    let aside = d.join("aside");
+    std::fs::rename(&f, &aside).unwrap();
+    std::fs::create_dir(&f).unwrap();
+    assert!(matches!(w.look(), Change::Broken(_)));
+    assert!(w.save().is_err());
+    std::fs::remove_dir(&f).unwrap();
+    std::fs::rename(&aside, &f).unwrap();
+    assert_eq!(w.look(), Change::None);
+    w.save().unwrap();
     std::fs::write(&f, "[[[").unwrap();
     assert!(matches!(w.look(), Change::Broken(_)));
     assert_eq!(w.value.slot("places").unwrap().size, Some(250.0));

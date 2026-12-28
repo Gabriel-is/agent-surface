@@ -24,4 +24,4 @@ pub mod surface;
 pub mod watch;
 
 pub use command::{Arg, Command, Kind, Level, Undo};
-pub use surface::{Ask, Call, Client, Dispatch, Host, Leaving, Manifest, Ran, Refusal, Reply, Session, Surface, Verdict};
+pub use surface::{Ask, Call, Client, Dispatch, Finisher, Host, Leaving, Manifest, Ran, Refusal, Reply, Session, Surface, Verdict};

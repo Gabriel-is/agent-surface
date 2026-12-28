@@ -229,7 +229,9 @@ fn a_yes_counts_only_for_what_the_person_saw() {
     s.call(&c, "add", args(json!({"text": "more"})), false, LONG);
     assert!(s.answer(ask.id, true));
     // It's asked again, with what is true now.
+    let old = ask.id;
     let ask = app.wait_for_ask();
+    assert!(ask.id != old && !s.answer(old, true), "a second click on the old question");
     assert_eq!(ask.detail.as_deref(), Some("there are 1"));
     assert_eq!(*app.notes.lock().unwrap(), ["more"]);
     assert!(s.answer(ask.id, true));
@@ -245,7 +247,7 @@ fn why_something_was_refused_stays_in_the_app() {
         app.surface.call(&c, "add", args(json!({"text": "forbidden"})), false, LONG);
     }
     let log = app.surface.log();
-    assert_eq!(log.len(), 1, "the same refusal is one line");
+    assert_eq!((log.len(), log[0].times), (1, 5), "the same refusal is one line");
     assert_eq!(log[0].user_detail.as_deref(), Some("because of rule 7"));
     let Reply::Done(changes) = app.surface.call(&c, "changes", Map::new(), false, LONG) else { panic!() };
     assert!(changes.to_string().contains("not_that") && !changes.to_string().contains("rule 7"), "{changes}");
@@ -263,6 +265,37 @@ fn slow_work_is_answered_when_it_ends() {
     assert!(!s.complete(id, Ok(json!("again"))));
     assert_eq!(s.result(&c, ticket, LONG), Reply::Done(json!("copied")));
     assert_eq!(s.log()[0].outcome, "done");
+    // A worker that ends without a word.
+    s.call(&c, "add", args(json!({"text": "slow"})), false, Duration::from_millis(300));
+    let id = app.slow.lock().unwrap()[1];
+    drop(s.finisher(id));
+    assert_eq!(code(&s.result(&c, id, LONG)), "failed");
+    // Work that never ends can't pile up.
+    let all: Vec<Reply> = (0..30).map(|_| s.call(&c, "add", args(json!({"text": "slow"})), false, Duration::from_millis(1))).collect();
+    assert_eq!(code(&all[29]), "busy");
+}
+
+#[test]
+fn a_client_dropped_while_the_app_looks_at_its_call_gets_nothing() {
+    struct Drops(Arc<Surface>);
+    impl Host for Drops {
+        fn state(&mut self) -> Value {
+            json!("secret")
+        }
+        fn check(&mut self, c: &Call) -> Verdict {
+            self.0.drop_client(&c.client);
+            Verdict::Ask(None)
+        }
+        fn run(&mut self, _: &Call) -> Result<Ran, Refusal> {
+            unreachable!()
+        }
+    }
+    let s = Surface::builder("x", "1", "An app.").build();
+    let c = client(Level::Read);
+    let ticket = s.submit(&c, "state", Map::new(), false).unwrap();
+    s.poll(&mut Drops(s.clone()));
+    assert!(s.asks().is_empty());
+    assert_eq!(code(&s.result(&c, ticket, Duration::ZERO)), "unknown_ticket");
 }
 
 #[test]
@@ -347,14 +380,34 @@ fn the_local_api_lets_in_only_allowed_programs() {
     // app that knows nothing of this one. It's out at once, everywhere.
     let mut other = Clients::load(&d).unwrap();
     assert!(matches!(bot.call("add", args(json!({"text": "careful"})), false, Duration::from_millis(500)), Ok(Reply::Waiting { for_user: true, .. })));
+    let ask = app.wait_for_ask();
+    let held = std::thread::spawn({
+        let d = d.clone();
+        move || Remote::new(&d, "bot").events(None, Duration::from_secs(4))
+    });
+    std::thread::sleep(Duration::from_millis(300));
     Clients::load(&d).unwrap().forget("bot").unwrap();
+    // Nobody asks the server anything, and the question still goes away.
+    for _ in 0..400 {
+        if app.surface.asks().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.surface.answer(ask.id, true));
+    app.surface.emit("added", json!({"after": "it was forgotten"}));
+    assert!(held.join().unwrap().is_err(), "a request that was waiting gets nothing more");
     assert!(get(&host, &auth).contains(" 401 "));
-    assert!(app.surface.asks().is_empty());
     // An older list doesn't bring it back.
     other.allow("friend", Level::Read).unwrap();
     assert!(get(&host, &auth).contains(" 401 "));
     assert_eq!(Clients::load(&d).unwrap().list.len(), 1);
+    // Turning access off refuses what is still open.
+    other.allow("bot", Level::Change).unwrap();
+    assert!(matches!(bot.call("add", args(json!({"text": "careful"})), false, Duration::from_millis(500)), Ok(Reply::Waiting { .. })));
+    assert_eq!(app.surface.asks().len(), 1);
     drop(server);
+    assert!(app.surface.asks().is_empty());
     assert!(!d.join(RUNNING).exists());
     assert!(bot.manifest().is_err());
     let _ = std::fs::remove_dir_all(&d);
