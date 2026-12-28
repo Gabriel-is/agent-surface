@@ -42,6 +42,7 @@ impl Panel {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Slot {
     pub panel: String,
     #[serde(default)]
@@ -52,6 +53,7 @@ pub struct Slot {
 
 /// Region → its panels in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layout {
     #[serde(default)]
     pub regions: BTreeMap<String, Vec<Slot>>,
@@ -103,8 +105,8 @@ impl Layout {
         self.regions.get(region).into_iter().flatten().filter(|s| !s.hidden).collect()
     }
 
-    /// Put a panel in `region` before the one now at `place` (counted without
-    /// itself); past the end is last.
+    /// Put a panel in `region` before the one now at `place`, counting only
+    /// panels that show and not itself; past the end is last.
     pub fn move_to(&mut self, panels: &[Panel], panel: &str, region: &str, place: usize) -> Result<(), Refusal> {
         let p = panels.iter().find(|p| p.id == panel).ok_or(NO_PANEL)?;
         if !p.regions.iter().any(|r| r == region) {
@@ -113,7 +115,7 @@ impl Layout {
         let (from, i) = self.at(panel).ok_or(NO_PANEL)?;
         let slot = self.regions.get_mut(&from).ok_or(NO_PANEL)?.remove(i);
         let to = self.regions.entry(region.into()).or_default();
-        let place = place.min(to.len());
+        let place = to.iter().enumerate().filter(|(_, s)| !s.hidden).nth(place).map_or(to.len(), |(i, _)| i);
         to.insert(place, slot);
         self.regions.retain(|_, s| !s.is_empty());
         Ok(())
@@ -167,7 +169,7 @@ impl Layout {
 
 fn fit(p: &Panel, size: Option<f32>) -> Option<f32> {
     let (min, usual, max) = p.size?;
-    Some(size.filter(|s| s.is_finite()).unwrap_or(usual).clamp(min, max))
+    Some(size.filter(|s| s.is_finite()).unwrap_or(usual).max(min).min(max))
 }
 
 /// The layout's commands, for [`crate::surface::Builder::commands`]. The host
@@ -180,7 +182,7 @@ pub fn commands(panels: &[Panel]) -> Vec<Command> {
     let panel = || Kind::choice(&ids);
     vec![
         Command::new("layout_get", Level::Read, "Where the app's panels are, and where each one can go."),
-        Command::new("layout_move", Level::Change, "Move a panel to another place in the window.").arg("panel", panel(), "Which panel.").arg("region", Kind::choice(&regions), "Where to.").opt("place", Kind::Int { min: 0, max: 100 }, "Its place in that region, from 0; last if left out.").undoable(),
+        Command::new("layout_move", Level::Change, "Move a panel to another place in the window.").arg("panel", panel(), "Which panel.").arg("region", Kind::choice(&regions), "Where to.").opt("place", Kind::Int { min: 0, max: 100 }, "Its place among the panels showing there, from 0; last if left out.").undoable(),
         Command::new("layout_show", Level::Change, "Show or hide a panel.").arg("panel", panel(), "Which panel.").arg("shown", Kind::Bool, "Whether it shows.").undoable(),
         Command::new("layout_resize", Level::Change, "Set a panel's size.").arg("panel", panel(), "Which panel.").arg("size", Kind::Number { min: 0.0, max: 10_000.0 }, "In the app's own points; kept within the panel's limits.").undoable(),
         Command::new("layout_reset", Level::Change, "Put every panel back where it started.").undoable(),

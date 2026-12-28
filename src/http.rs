@@ -9,6 +9,7 @@
 //! Every other request needs `Authorization: Bearer <token>`. Browsers are
 //! kept out: a request with an `Origin`, or for another `Host`, is refused.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -24,8 +25,11 @@ use crate::command::Level;
 use crate::surface::{Client, Surface};
 
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_BODY: usize = 1024 * 1024;
-const MAX_CONNECTIONS: usize = 32;
+pub(crate) const MAX_BODY: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+/// Requests of one client that may wait at the same time; more are answered
+/// at once.
+const MAX_WAITS: usize = 8;
 /// A whole request has to arrive within this.
 const READ_TIME: Duration = Duration::from_secs(10);
 
@@ -65,24 +69,28 @@ pub struct Allowed {
 }
 
 /// The clients the user allowed, kept in `clients.json` in the app's folder.
+/// The file is what counts: every copy of the app reads it again for each
+/// request, so a forgotten client is out everywhere at once.
 /// Whoever can read that folder can use the tokens: keep it private to the user.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Clients {
-    path: PathBuf,
+    dir: PathBuf,
     pub list: Vec<Allowed>,
+}
+
+fn read_clients(dir: &Path) -> std::io::Result<Vec<Allowed>> {
+    match std::fs::read(dir.join("clients.json")) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 impl Clients {
     /// No file means no clients. A file that can't be read is an error, not
     /// an empty list, so it's never overwritten by accident.
     pub fn load(dir: &Path) -> std::io::Result<Clients> {
-        let path = dir.join("clients.json");
-        let list = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        Ok(Clients { path, list })
+        Ok(Clients { dir: dir.into(), list: read_clients(dir)? })
     }
 
     /// Allow a client (or change what it may do), with a new token.
@@ -93,24 +101,27 @@ impl Clients {
         }
         // Nothing over the API is ever "user only".
         let client = Client { name: name.into(), level: level.min(Level::Destructive) };
-        self.list.retain(|a| a.client.name != name);
-        self.list.push(Allowed { client, token: new_token() });
-        self.save()?;
+        self.change(|l| {
+            l.retain(|a| a.client.name != name);
+            l.push(Allowed { client, token: new_token() });
+        })?;
         Ok(self.list.last().unwrap())
     }
 
     pub fn forget(&mut self, name: &str) -> std::io::Result<()> {
-        self.list.retain(|a| a.client.name != name);
-        self.save()
+        self.change(|l| l.retain(|a| a.client.name != name))
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        write_private(&self.path, &serde_json::to_vec_pretty(&self.list)?)
-    }
-
-    fn find(&self, token: &str) -> Option<Client> {
-        // Looks at all of them, whichever matches.
-        self.list.iter().fold(None, |found, a| if is_key(&a.token) && same(&a.token, token) { Some(a.client.clone()) } else { found })
+    /// Change what the file says now, not what it said when this was loaded.
+    fn change(&mut self, f: impl FnOnce(&mut Vec<Allowed>)) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("clients.lock"))?;
+        lock.lock()?;
+        let mut list = read_clients(&self.dir)?;
+        f(&mut list);
+        write_private(&self.dir.join("clients.json"), &serde_json::to_vec_pretty(&list)?)?;
+        self.list = list;
+        Ok(())
     }
 }
 
@@ -148,7 +159,10 @@ pub const RUNNING: &str = "running.json";
 
 struct Shared {
     surface: Arc<Surface>,
-    clients: Mutex<Clients>,
+    dir: PathBuf,
+    /// As they were at the last request, to notice who is gone.
+    known: Mutex<Vec<Allowed>>,
+    waits: Mutex<HashMap<String, usize>>,
     secret: String,
     port: u16,
     stop: AtomicBool,
@@ -163,14 +177,16 @@ pub struct Server {
 
 impl Server {
     /// Listen on a free local port and write `running.json` into `dir`, the
-    /// app's private folder.
-    pub fn start(surface: Arc<Surface>, clients: Clients, dir: &Path) -> std::io::Result<Server> {
+    /// app's private folder. The clients in that folder may use it. With two
+    /// copies of an app running, clients reach the one that started last.
+    pub fn start(surface: Arc<Surface>, dir: &Path) -> std::io::Result<Server> {
+        let known = Mutex::new(read_clients(dir)?);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let secret = new_token();
         let file = dir.join(RUNNING);
         write_private(&file, &serde_json::to_vec(&Running { port, pid: std::process::id(), secret: secret.clone() })?)?;
-        let shared = Arc::new(Shared { surface, clients: Mutex::new(clients), secret, port, stop: AtomicBool::new(false), open: AtomicUsize::new(0) });
+        let shared = Arc::new(Shared { surface, dir: dir.into(), known, waits: Mutex::default(), secret, port, stop: AtomicBool::new(false), open: AtomicUsize::new(0) });
         let s = shared.clone();
         std::thread::Builder::new().name("agent-surface".into()).spawn(move || {
             for c in listener.incoming() {
@@ -195,10 +211,44 @@ impl Server {
     pub fn port(&self) -> u16 {
         self.shared.port
     }
+}
 
-    /// Allow, change or forget clients while running.
-    pub fn clients<R>(&self, f: impl FnOnce(&mut Clients) -> R) -> R {
-        f(&mut self.shared.clients.lock().unwrap_or_else(|e| e.into_inner()))
+impl Shared {
+    /// Who has this token, by the file as it is now.
+    fn who(&self, token: &str) -> std::io::Result<Option<Client>> {
+        let now = read_clients(&self.dir)?;
+        // Looks at all of them, whichever matches.
+        let found = now.iter().fold(None, |f, a| if is_key(&a.token) && same(&a.token, token) { Some(a.client.clone()) } else { f });
+        let before = std::mem::replace(&mut *self.known.lock().unwrap_or_else(|e| e.into_inner()), now.clone());
+        for old in before.iter().filter(|b| !now.iter().any(|n| n.token == b.token)) {
+            self.surface.drop_client(&old.client.name);
+        }
+        Ok(found)
+    }
+}
+
+/// A request that may wait, for as long as it does.
+struct Wait<'a>(&'a Shared, String);
+
+impl<'a> Wait<'a> {
+    /// How long this one may wait.
+    fn new(s: &'a Shared, client: &str, asked: Duration) -> (Wait<'a>, Duration) {
+        let mut w = s.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let n = w.entry(client.into()).or_insert(0);
+        *n += 1;
+        (Wait(s, client.into()), if *n > MAX_WAITS { Duration::ZERO } else { asked })
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = w.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                w.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -344,18 +394,33 @@ fn answer(s: &Shared, r: &Request) -> (u16, Value) {
         };
     }
     let token = r.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).unwrap_or_default();
-    let Some(client) = s.clients.lock().unwrap_or_else(|e| e.into_inner()).find(token) else {
-        return (401, problem("no_token", "A token from the app is needed."));
+    let client = match s.who(token) {
+        Ok(Some(c)) => c,
+        Ok(None) => return (401, problem("no_token", "A token from the app is needed.")),
+        Err(_) => return (503, problem("no_clients", "The list of allowed clients can't be read.")),
     };
+    let waits = |d: Duration| Wait::new(s, &client.name, d);
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/manifest") => (200, json!(s.surface.manifest())),
-        ("GET", "/events") => (200, s.surface.events(r.param("since").and_then(|v| v.parse().ok()), r.wait())),
+        ("GET", "/events") => match r.param("since").map(str::parse).transpose() {
+            Ok(since) => {
+                let (_held, wait) = waits(r.wait());
+                (200, s.surface.events(since, wait))
+            }
+            Err(_) => (400, problem("bad_request", "since is a number.")),
+        },
         ("GET", "/result") => match r.param("ticket").and_then(|v| v.parse().ok()) {
-            Some(t) => (200, s.surface.result(&client, t, r.wait()).to_json()),
+            Some(t) => {
+                let (_held, wait) = waits(r.wait());
+                (200, s.surface.result(&client, t, wait).to_json())
+            }
             None => (400, problem("bad_request", "A ticket is a number.")),
         },
         ("POST", "/do") => match serde_json::from_slice::<Do>(&r.body) {
-            Ok(d) => (200, s.surface.call(&client, &d.command, d.args, d.dry_run, Duration::from_millis(d.wait_ms)).to_json()),
+            Ok(d) => {
+                let (_held, wait) = waits(Duration::from_millis(d.wait_ms));
+                (200, s.surface.call(&client, &d.command, d.args, d.dry_run, wait).to_json())
+            }
             Err(_) => (400, problem("bad_request", "Send JSON with command, args, dry_run and wait_ms.")),
         },
         _ => (404, problem("not_found", "There is nothing at that address.")),

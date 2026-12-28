@@ -18,10 +18,11 @@ Pick the level by the worst thing the command can do. If it depends on the value
 ## 2. Implement `Host`
 
 - `state` returns what an agent may know: what's open, what's selected.
-- `check` looks at a call before it runs. Return `Ask` or `Refuse` when a value needs it. It runs again after the person said yes, because things may have changed.
+- `check` looks at a call before it runs. Return `Ask` or `Refuse` when a value needs it. It runs again after the person said yes. If the text you give with `Ask` is different by then, they're asked again, so put what matters in it ("501 files").
+- A dry run is never asked about. If its answer would tell too much, refuse it in `check`.
 - `run` does it. When `call.dry_run` is set, say what would happen and change nothing.
 
-Hand slow work to your own worker and return at once. `run` is on your app's thread.
+`run` is on your app's thread, so hand slow work to a worker: return `Ran::Later`, and call `surface.complete(call.id, result)` when it ends. The client waits, and the log says "done" only then.
 
 ## 3. Build it, and poll
 
@@ -43,11 +44,22 @@ Don't make "yes" the default button, and don't accept a key press that was meant
 
 ## 5. Let clients in
 
-The person allows a client in your settings (`Clients::allow`). `Server::start` runs the local API. Keep it off until the person turns it on.
+The person allows a client in your settings (`Clients::allow`, `Clients::forget`). `Server::start` runs the local API. Keep it off until the person turns it on.
+
+`clients.json` is read again for every request, so forgetting a client works at once, in every running copy of the app. What it still had waiting is refused.
+
+Use a folder only the user can read, such as your app's folder under `%APPDATA%` or `~/.config`. On Windows the files get that folder's permissions.
 
 For MCP, start your own program with a flag and call `mcp::serve` with a `Remote`. If your app already has an MCP server, mount `mcp::tools` and `mcp::call` on it.
 
-## 6. Test it
+## 6. Panels as data (if you want them)
+
+- Describe each `Panel`: where it can go, whether it can be hidden, and its sizes. Add `layout::commands(&panels)` to your commands.
+- Keep the `Layout` in a `Watched` file. Call its `poll` every frame, and `normalize` the layout after every load.
+- In `run`, hand the call to `Layout::run`, then `save`. Keep a copy from before for your `undo`.
+- When `poll` says `Broken`, show the person why. `save` is refused until they fix the file, so their edit isn't lost.
+
+## 7. Test it
 
 ```rust
 assert_eq!(agent_surface::conform::check(surface.manifest()), Vec::<String>::new());
@@ -55,4 +67,4 @@ assert_eq!(agent_surface::conform::check(surface.manifest()), Vec::<String>::new
 
 This fails when a command has no description, doesn't say whether it can be undone, or is destructive without a dry run.
 
-Call `surface.user_did` when the person does the same things by hand. Then the change log tells the whole story.
+`surface.log()` is for your own screen: it has why something was refused, which agents never see. Call `surface.user_did` when the person does the same things by hand. Then the change log tells the whole story.

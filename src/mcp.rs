@@ -72,7 +72,11 @@ pub fn call(d: &dyn Dispatch, name: &str, args: &Value) -> Value {
             None => Ok(Reply::Refused { code: "invalid_args".into(), message: "ticket must be a number".into() }),
         }
     } else if name == TOOLS[1] {
-        return match d.events(args.get("since").and_then(Value::as_u64), MAX_WAIT) {
+        let since = args.get("since").filter(|v| !v.is_null());
+        if since.is_some_and(|v| !v.is_u64()) {
+            return result(&json!({"ok": false, "code": "invalid_args", "message": "since must be a number"}), true);
+        }
+        return match d.events(since.and_then(Value::as_u64), MAX_WAIT) {
             Ok(v) => result(&v, false),
             Err(e) => result(&json!({"ok": false, "code": "unreachable", "message": e}), true),
         };
@@ -101,8 +105,15 @@ fn result(v: &Value, error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": error})
 }
 
-/// Answer one JSON-RPC message; `None` for notifications.
+/// Answer one JSON-RPC message, or a batch of them; `None` for notifications.
 pub fn handle(d: &dyn Dispatch, app: &str, version: &str, msg: &Value) -> Option<Value> {
+    if let Value::Array(l) = msg {
+        if l.is_empty() || l.iter().any(|m| !m.is_object()) {
+            return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "invalid request"}}));
+        }
+        let out: Vec<Value> = l.iter().filter_map(|m| handle(d, app, version, m)).collect();
+        return (!out.is_empty()).then_some(Value::Array(out));
+    }
     let id = msg.get("id")?.clone();
     let params = &msg["params"];
     let ok = |r: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": r}));
@@ -129,6 +140,15 @@ pub fn handle(d: &dyn Dispatch, app: &str, version: &str, msg: &Value) -> Option
     }
 }
 
+/// A call's place, free again however the call ends.
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// An MCP server on these streams, until `input` ends.
 pub fn serve<W: Write + Send + 'static>(d: Arc<dyn Dispatch>, app: &str, version: &str, input: impl BufRead, out: W) {
     let out = Arc::new(Mutex::new(out));
@@ -149,15 +169,16 @@ pub fn serve<W: Write + Send + 'static>(d: Arc<dyn Dispatch>, app: &str, version
         };
         // Calls can wait for a person: they get their own thread, so a ping
         // still gets through.
-        if msg["method"] == "tools/call" && running.load(Ordering::Acquire) < MAX_CALLS {
+        if (msg["method"] == "tools/call" || msg.is_array()) && running.load(Ordering::Acquire) < MAX_CALLS {
             running.fetch_add(1, Ordering::AcqRel);
-            let (d, out, n, app, version) = (d.clone(), out.clone(), running.clone(), app.to_string(), version.to_string());
+            let held = Held(running.clone());
+            let (d, out, app, version) = (d.clone(), out.clone(), app.to_string(), version.to_string());
             threads.retain(|t: &std::thread::JoinHandle<()>| !t.is_finished());
             threads.push(std::thread::spawn(move || {
+                let _held = held;
                 if let Some(r) = handle(&*d, &app, &version, &msg) {
                     send(&out, &r);
                 }
-                n.fetch_sub(1, Ordering::AcqRel);
             }));
         } else if let Some(r) = handle(&*d, app, version, &msg) {
             send(&out, &r);

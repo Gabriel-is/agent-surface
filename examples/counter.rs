@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agent_surface::http::{Clients, Server};
 use agent_surface::remote::Remote;
-use agent_surface::{cli, mcp, Call, Command, Host, Kind, Level, Refusal, Surface};
+use agent_surface::{cli, mcp, Call, Command, Host, Kind, Level, Ran, Refusal, Surface};
 use serde_json::{json, Value};
 
 struct Counter {
@@ -25,20 +25,20 @@ impl Host for Counter {
         json!({"count": self.n})
     }
 
-    fn run(&mut self, c: &Call) -> Result<Value, Refusal> {
+    fn run(&mut self, c: &Call) -> Result<Ran, Refusal> {
         let new = match c.command.as_str() {
             "add" => self.n + c.int("by").unwrap_or(1),
-            "reset" if c.dry_run => return Ok(json!({"would_lose": self.n})),
+            "reset" if c.dry_run => return Ok(json!({"would_lose": self.n}).into()),
             "reset" => 0,
             "undo" => {
                 self.n = self.before.pop().ok_or(Refusal::new("nothing_to_undo", "Nothing to undo."))?;
-                return Ok(json!(self.n));
+                return Ok(json!(self.n).into());
             }
             _ => return Err(Refusal::new("unknown_command", "There is no such command.")),
         };
         self.before.push(self.n);
         self.n = new;
-        Ok(json!(self.n))
+        Ok(json!(self.n).into())
     }
 }
 
@@ -51,7 +51,8 @@ fn commands() -> Vec<Command> {
 }
 
 fn main() {
-    let dir = std::env::temp_dir().join("agent-surface-counter");
+    // Private to the user: it holds the tokens.
+    let dir = std::env::home_dir().expect("no home folder").join(".agent-surface-counter");
     let words: Vec<String> = std::env::args().skip(1).collect();
     if words.first().is_some_and(|w| w == "--mcp") {
         return mcp::serve(Arc::new(Remote::new(&dir, "example")), "counter", "0.1", std::io::stdin().lock(), std::io::stdout());
@@ -70,7 +71,7 @@ fn main() {
         .build();
     let mut clients = Clients::load(&dir).expect("clients.json can't be read");
     clients.allow("example", Level::Destructive).expect("the folder can't be written");
-    let _server = Server::start(surface.clone(), clients, &dir).expect("the server can't start");
+    let _server = Server::start(surface.clone(), &dir).expect("the server can't start");
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let _ = tx.send(Some(line));

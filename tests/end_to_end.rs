@@ -20,7 +20,7 @@ fn folder(name: &str) -> PathBuf {
 
 /// Notes that can be added, renamed (not to "secret") and erased.
 #[derive(Default)]
-struct Notes(Arc<Mutex<Vec<String>>>);
+struct Notes(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u64>>>);
 
 impl Host for Notes {
     fn state(&mut self) -> Value {
@@ -30,22 +30,27 @@ impl Host for Notes {
         match c.text("text") {
             Some("forbidden") => Verdict::Refuse(Refusal::new("not_that", "The app doesn't take that.").detail("because of rule 7")),
             Some("careful") => Verdict::Ask(Some("this one is odd".into())),
+            Some("counted") => Verdict::Ask(Some(format!("there are {}", self.0.lock().unwrap().len()))),
             _ => Verdict::Allow,
         }
     }
-    fn run(&mut self, c: &Call) -> Result<Value, Refusal> {
+    fn run(&mut self, c: &Call) -> Result<Ran, Refusal> {
         let mut n = self.0.lock().unwrap();
         match c.command.as_str() {
+            "add" if c.text("text") == Some("slow") => {
+                self.1.lock().unwrap().push(c.id);
+                return Ok(Ran::Later);
+            }
             "add" => n.push(c.text("text").unwrap().into()),
-            "erase" if c.dry_run => return Ok(json!({"would_erase": n.len()})),
+            "erase" if c.dry_run => return Ok(json!({"would_erase": n.len()}).into()),
             "erase" => n.clear(),
             _ => unreachable!(),
         }
-        Ok(json!(n.len()))
+        Ok(json!(n.len()).into())
     }
 }
 
-fn hide_keys(mut v: Value) -> Value {
+fn hide_keys(mut v: Value, _: Leaving) -> Value {
     if let Some(k) = v.get_mut("key") {
         *k = json!("(hidden)");
     }
@@ -55,6 +60,7 @@ fn hide_keys(mut v: Value) -> Value {
 struct App {
     surface: Arc<Surface>,
     notes: Arc<Mutex<Vec<String>>>,
+    slow: Arc<Mutex<Vec<u64>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -77,15 +83,16 @@ impl App {
             .build();
         let notes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (s, n, st) = (surface.clone(), notes.clone(), stop.clone());
+        let slow = Arc::new(Mutex::new(Vec::new()));
+        let (s, n, sl, st) = (surface.clone(), notes.clone(), slow.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
-            let mut host = Notes(n);
+            let mut host = Notes(n, sl);
             while !st.load(Ordering::Relaxed) {
                 let _ = rx.recv_timeout(Duration::from_millis(20));
                 s.poll(&mut host);
             }
         });
-        App { surface, notes, stop, thread: Some(thread) }
+        App { surface, notes, slow, stop, thread: Some(thread) }
     }
 
     fn wait_for_ask(&self) -> Ask {
@@ -179,8 +186,8 @@ fn destructive_commands_wait_for_a_person() {
     let Reply::Waiting { ticket, .. } = r else { panic!("{r:?}") };
     s.answer(app.wait_for_ask().id, true);
     assert_eq!(s.result(&c, ticket, LONG), Reply::Done(json!(0)));
-    // An answer is given out once.
-    assert_eq!(code(&s.result(&c, ticket, Duration::ZERO)), "unknown_ticket");
+    // It can be read again, in case it got lost on the way.
+    assert_eq!(s.result(&c, ticket, Duration::ZERO), Reply::Done(json!(0)));
     let log: Vec<_> = s.log().into_iter().map(|e| (e.actor, e.command, e.outcome)).collect();
     let line = |o: &str| ("tester".to_string(), "erase".to_string(), o.to_string());
     assert_eq!(log, [line("declined"), line("done")]);
@@ -212,6 +219,92 @@ fn what_leaves_is_redacted() {
     assert!(all.contains("(hidden)") && !all.contains("hunter2"), "{all}");
 }
 
+#[test]
+fn a_yes_counts_only_for_what_the_person_saw() {
+    let app = App::start();
+    let (s, c) = (&app.surface, client(Level::Change));
+    let Reply::Waiting { ticket, .. } = s.call(&c, "add", args(json!({"text": "counted"})), false, Duration::ZERO) else { panic!() };
+    let ask = app.wait_for_ask();
+    assert_eq!(ask.detail.as_deref(), Some("there are 0"));
+    s.call(&c, "add", args(json!({"text": "more"})), false, LONG);
+    assert!(s.answer(ask.id, true));
+    // It's asked again, with what is true now.
+    let ask = app.wait_for_ask();
+    assert_eq!(ask.detail.as_deref(), Some("there are 1"));
+    assert_eq!(*app.notes.lock().unwrap(), ["more"]);
+    assert!(s.answer(ask.id, true));
+    assert_eq!(s.result(&c, ticket, LONG), Reply::Done(json!(2)));
+    assert!(!s.answer(ask.id, true), "no longer open");
+}
+
+#[test]
+fn why_something_was_refused_stays_in_the_app() {
+    let app = App::start();
+    let c = client(Level::Change);
+    for _ in 0..5 {
+        app.surface.call(&c, "add", args(json!({"text": "forbidden"})), false, LONG);
+    }
+    let log = app.surface.log();
+    assert_eq!(log.len(), 1, "the same refusal is one line");
+    assert_eq!(log[0].user_detail.as_deref(), Some("because of rule 7"));
+    let Reply::Done(changes) = app.surface.call(&c, "changes", Map::new(), false, LONG) else { panic!() };
+    assert!(changes.to_string().contains("not_that") && !changes.to_string().contains("rule 7"), "{changes}");
+}
+
+#[test]
+fn slow_work_is_answered_when_it_ends() {
+    let app = App::start();
+    let (s, c) = (&app.surface, client(Level::Change));
+    let r = s.call(&c, "add", args(json!({"text": "slow"})), false, Duration::from_millis(300));
+    let Reply::Waiting { ticket, for_user: false } = r else { panic!("{r:?}") };
+    assert!(s.log().is_empty(), "not done yet");
+    let id = app.slow.lock().unwrap()[0];
+    assert!(s.complete(id, Ok(json!("copied"))));
+    assert!(!s.complete(id, Ok(json!("again"))));
+    assert_eq!(s.result(&c, ticket, LONG), Reply::Done(json!("copied")));
+    assert_eq!(s.log()[0].outcome, "done");
+}
+
+#[test]
+fn a_panic_in_the_app_still_gives_an_answer() {
+    struct Bad;
+    impl Host for Bad {
+        fn state(&mut self) -> Value {
+            panic!("on purpose, for the test")
+        }
+        fn run(&mut self, _: &Call) -> Result<Ran, Refusal> {
+            unreachable!()
+        }
+    }
+    let s = Surface::builder("x", "1", "An app.").build();
+    let c = client(Level::Read);
+    let Reply::Waiting { ticket, .. } = s.call(&c, "state", Map::new(), false, Duration::ZERO) else { panic!() };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll(&mut Bad))).is_err());
+    assert_eq!(code(&s.result(&c, ticket, LONG)), "failed");
+}
+
+#[test]
+fn a_restart_is_noticed_and_old_tickets_mean_nothing() {
+    let build = || Surface::builder("x", "1", "An app.").event("e", "it happened").build();
+    let c = client(Level::Read);
+    let old = build();
+    let Reply::Waiting { ticket, .. } = old.call(&c, "state", Map::new(), false, Duration::ZERO) else { panic!() };
+    let since = old.events(None, Duration::ZERO)["next"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let new = build();
+    new.emit("e", json!(1));
+    // At once, not after the wait.
+    let t = std::time::Instant::now();
+    let v = new.events(Some(since), LONG);
+    assert!(v["missed"] == true && v["events"].as_array().unwrap().len() == 1 && t.elapsed() < Duration::from_secs(5), "{v}");
+    let v = new.events(v["next"].as_u64(), Duration::ZERO);
+    assert!(v["missed"] == false && v["events"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(new.events(Some(u64::MAX), LONG)["missed"], true);
+    let Reply::Waiting { ticket: t2, .. } = new.call(&c, "state", Map::new(), false, Duration::ZERO) else { panic!() };
+    assert!(t2 > ticket && t2 < 1 << 53);
+    assert_eq!(code(&new.result(&c, ticket, LONG)), "unknown_ticket");
+}
+
 fn raw(port: u16, text: &str) -> String {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.write_all(text.as_bytes()).unwrap();
@@ -227,7 +320,7 @@ fn the_local_api_lets_in_only_allowed_programs() {
     let mut clients = Clients::load(&d).unwrap();
     let token = clients.allow("bot", Level::Change).unwrap().token.clone();
     assert!(clients.allow("user", Level::Read).is_err());
-    let server = Server::start(app.surface.clone(), clients, &d).unwrap();
+    let server = Server::start(app.surface.clone(), &d).unwrap();
     let p = server.port();
     let get = |host: &str, extra: &str| raw(p, &format!("GET /manifest HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n"));
     let (host, auth) = (format!("127.0.0.1:{p}"), format!("Authorization: Bearer {token}\r\n"));
@@ -249,9 +342,18 @@ fn the_local_api_lets_in_only_allowed_programs() {
     let next = bot.events(None, Duration::ZERO).unwrap()["next"].as_u64().unwrap();
     app.surface.emit("added", json!({"n": 1}));
     assert_eq!(bot.events(Some(next), LONG).unwrap()["events"][0]["event"], "added");
-    // Forgotten: out at once.
-    server.clients(|c| c.forget("bot")).unwrap();
+    assert!(bot.call("add", args(json!({"text": "x".repeat(2 << 20)})), false, LONG).unwrap_err().contains("too long"));
+    // A question is open when the client is forgotten, by another copy of the
+    // app that knows nothing of this one. It's out at once, everywhere.
+    let mut other = Clients::load(&d).unwrap();
+    assert!(matches!(bot.call("add", args(json!({"text": "careful"})), false, Duration::from_millis(500)), Ok(Reply::Waiting { for_user: true, .. })));
+    Clients::load(&d).unwrap().forget("bot").unwrap();
     assert!(get(&host, &auth).contains(" 401 "));
+    assert!(app.surface.asks().is_empty());
+    // An older list doesn't bring it back.
+    other.allow("friend", Level::Read).unwrap();
+    assert!(get(&host, &auth).contains(" 401 "));
+    assert_eq!(Clients::load(&d).unwrap().list.len(), 1);
     drop(server);
     assert!(!d.join(RUNNING).exists());
     assert!(bot.manifest().is_err());
@@ -295,7 +397,10 @@ fn mcp_offers_every_command_as_a_tool() {
     assert_eq!(call("erase", json!({"dry_run": "true"}))["isError"], true);
     assert!(app.surface.asks().is_empty());
     assert_eq!(call("allow_agents", json!({}))["isError"], true);
+    assert_eq!(call("wait_for_events", json!({"since": "5"}))["isError"], true);
     assert!(mcp::handle(&d, "notes", "1.0", &json!({"method": "notifications/initialized"})).is_none());
+    let batch = json!([{"id": 1, "method": "ping"}, {"method": "notifications/initialized"}, {"id": 2, "method": "ping"}]);
+    assert_eq!(mcp::handle(&d, "notes", "1.0", &batch).unwrap().as_array().unwrap().len(), 2);
     // The whole server, on streams.
     #[derive(Clone, Default)]
     struct Out(Arc<Mutex<Vec<u8>>>);

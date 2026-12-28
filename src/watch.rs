@@ -23,14 +23,15 @@ pub enum Change {
 pub struct Watched<T> {
     path: PathBuf,
     pub value: T,
-    text: Option<String>,
+    bytes: Option<Vec<u8>>,
+    broken: Option<String>,
     looked: Instant,
 }
 
 impl<T: Serialize + DeserializeOwned> Watched<T> {
     /// Read `path`, or start from `default` when there's no file.
     pub fn open(path: &Path, default: T) -> (Watched<T>, Change) {
-        let mut w = Watched { path: path.into(), value: default, text: None, looked: Instant::now() };
+        let mut w = Watched { path: path.into(), value: default, bytes: None, broken: None, looked: Instant::now() };
         let c = w.look();
         (w, c)
     }
@@ -45,38 +46,68 @@ impl<T: Serialize + DeserializeOwned> Watched<T> {
 
     pub fn look(&mut self) -> Change {
         self.looked = Instant::now();
-        let text = match std::fs::read_to_string(&self.path) {
+        let bytes = match std::fs::read(&self.path) {
             Ok(t) => t,
             // Missing (an editor may be saving it right now): keep what we have.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Change::None,
-            Err(e) => return Change::Broken(e.to_string()),
+            Err(e) => return self.broke(e.to_string()),
         };
-        if self.text.as_ref() == Some(&text) {
+        if self.bytes.as_ref() == Some(&bytes) {
             return Change::None;
         }
-        let r = toml::from_str(&text);
-        self.text = Some(text);
+        // An empty file is more likely one that's still being written.
+        let r = match std::str::from_utf8(&bytes) {
+            Ok(t) if t.trim().is_empty() => Err("the file is empty".to_string()),
+            Ok(t) => toml::from_str(t).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        self.bytes = Some(bytes);
+        self.broken = None;
         match r {
             Ok(v) => {
                 self.value = v;
                 Change::Loaded
             }
-            Err(e) => Change::Broken(e.to_string()),
+            Err(e) => self.broke(e),
         }
     }
 
+    /// Said once for each problem.
+    fn broke(&mut self, why: String) -> Change {
+        if self.broken.as_ref() == Some(&why) {
+            return Change::None;
+        }
+        self.broken = Some(why.clone());
+        Change::Broken(why)
+    }
+
+    /// Why the file can't be used right now, if it can't.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
     /// Write `value` to the file. Comments in it are lost. Refused when the
-    /// file changed since it was last read, so nobody's edit is overwritten:
-    /// `look`, then try again.
+    /// file changed since it was last read, or has a mistake in it, so nobody's
+    /// edit is overwritten: `look` and try again, or ask the person and
+    /// `overwrite`.
     pub fn save(&mut self) -> Result<(), String> {
-        let text = toml::to_string_pretty(&self.value).map_err(|e| e.to_string())?;
-        match std::fs::read_to_string(&self.path) {
-            Ok(now) if self.text.as_ref() != Some(&now) => return Err("the file was changed meanwhile".into()),
+        match std::fs::read(&self.path) {
+            Ok(now) if self.bytes.as_ref() != Some(&now) => return Err("the file was changed meanwhile".into()),
+            Ok(_) if self.broken.is_some() => return Err("the file has a mistake in it".into()),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
             _ => {}
         }
-        crate::http::write_private(&self.path, text.as_bytes()).map_err(|e| e.to_string())?;
-        self.text = Some(text);
+        self.overwrite()
+    }
+
+    /// Write `value` to the file, whatever is in it.
+    pub fn overwrite(&mut self) -> Result<(), String> {
+        let text = toml::to_string_pretty(&self.value).map_err(|e| e.to_string())?;
+        // Through a link, not over it.
+        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        crate::http::write_private(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+        self.bytes = Some(text.into_bytes());
+        self.broken = None;
         Ok(())
     }
 }

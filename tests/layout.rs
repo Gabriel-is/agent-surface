@@ -22,6 +22,10 @@ fn panels_move_hide_and_resize_within_their_rules() {
     assert_eq!(order(&l, "left"), ["preview", "places"]);
     l.move_to(&p, "preview", "left", 99).unwrap();
     assert_eq!(order(&l, "left"), ["places", "preview"]);
+    // Hidden panels don't count: 0 is before the first one that shows.
+    let mut h = Layout::new(&p);
+    h.move_to(&p, "places", "right", 0).unwrap();
+    assert_eq!(order(&h, "right"), ["preview", "places"]);
     assert_eq!(l.move_to(&p, "files", "left", 0).unwrap_err().code, "wrong_region");
     assert_eq!(l.move_to(&p, "nope", "left", 0).unwrap_err().code, "unknown_panel");
     assert_eq!(l.set_hidden(&p, "files", true).unwrap_err().code, "always_shown");
@@ -78,5 +82,20 @@ fn edits_to_the_file_show_up_and_broken_ones_do_no_harm() {
     assert_eq!(w.value.slot("places").unwrap().size, Some(250.0));
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "[[[");
     assert_eq!(w.look(), Change::None, "said once");
+    // The person's edit with a mistake in it isn't overwritten either.
+    assert!(w.save().is_err());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "[[[");
+    // A misspelled name is a mistake, not an empty layout.
+    std::fs::write(&f, text.replace("regions", "regoins")).unwrap();
+    assert!(matches!(w.look(), Change::Broken(_)));
+    for bad in [&b""[..], &[0xff, 0xfe]] {
+        std::fs::write(&f, bad).unwrap();
+        assert!(matches!(w.look(), Change::Broken(_)));
+        assert_eq!(w.look(), Change::None);
+        assert!(w.save().is_err());
+    }
+    w.overwrite().unwrap();
+    assert!(w.broken().is_none());
+    w.save().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

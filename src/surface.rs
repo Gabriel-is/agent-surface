@@ -14,13 +14,14 @@ use crate::command::{Command, Kind, Level};
 
 /// Calls waiting for the app's thread, at most.
 const MAX_QUEUE: usize = 64;
+const MAX_QUEUE_PER_CLIENT: usize = 16;
 /// Questions one client can have open in the app at a time.
 const MAX_ASKS_PER_CLIENT: usize = 3;
 /// A question nobody answers goes away, unanswered means no.
 const ASK_LASTS: Duration = Duration::from_secs(300);
 /// Answers nobody fetched.
 const KEEP_RESULTS: Duration = Duration::from_secs(600);
-const MAX_RESULTS: usize = 256;
+const MAX_RESULTS_PER_CLIENT: usize = 32;
 const MAX_EVENTS: usize = 1000;
 const MAX_LOG: usize = 1000;
 /// One request never holds its connection longer than this.
@@ -57,14 +58,46 @@ impl Refusal {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     Allow,
-    /// Ask the person first; the text is for the app's own card.
+    /// Ask the person first; the text is for the app's own card. After a yes
+    /// the call is checked again, and a different text means a new question:
+    /// put in it what matters ("501 files"), and nothing that always changes.
+    /// A dry run is never asked about: refuse it if its answer tells too much.
     Ask(Option<String>),
     Refuse(Refusal),
+}
+
+/// How a command ended.
+#[derive(Clone, Debug)]
+pub enum Ran {
+    Done(Value),
+    /// It's still going, on a worker of the app's: [`Surface::complete`] gives
+    /// the answer, with the call's id. The client waits until then.
+    Later,
+}
+
+impl From<Value> for Ran {
+    fn from(v: Value) -> Ran {
+        Ran::Done(v)
+    }
+}
+
+/// What the redaction hook is looking at.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Leaving<'a> {
+    /// The answer to a call.
+    Answer { client: &'a str, command: &'a str },
+    /// An event's data.
+    Event { name: &'a str },
+    /// The arguments of a line in the change log.
+    Change { command: &'a str },
 }
 
 /// One command to run.
 #[derive(Clone, Debug)]
 pub struct Call {
+    /// The call's own number, for [`Surface::complete`].
+    pub id: u64,
     pub client: String,
     pub command: String,
     pub args: Map<String, Value>,
@@ -95,18 +128,20 @@ pub trait Host {
     /// What an agent may know about the app right now.
     fn state(&mut self) -> Value;
 
-    /// Look at a call before it runs; the answer can depend on the values.
+    /// Look at a call before it runs, `state` too; the answer can depend on
+    /// the values. Only `changes` doesn't come here: the library answers it.
     /// Destructive commands are asked about even if this says `Allow`.
     fn check(&mut self, _call: &Call) -> Verdict {
         Verdict::Allow
     }
 
-    fn run(&mut self, call: &Call) -> Result<Value, Refusal>;
+    fn run(&mut self, call: &Call) -> Result<Ran, Refusal>;
 }
 
 /// A question for the person at the app. The arguments come from an agent:
 /// show them as plain text.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Ask {
     pub id: u64,
     pub call: Call,
@@ -118,6 +153,7 @@ pub struct Ask {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Reply {
     Done(Value),
     /// No answer yet; ask again with the ticket. `for_user`: a person has to
@@ -153,6 +189,7 @@ impl Reply {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Event {
     pub name: String,
     pub description: String,
@@ -160,6 +197,7 @@ pub struct Event {
 
 /// Everything a client needs to know to use an app.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Manifest {
     pub app: String,
     pub version: String,
@@ -172,6 +210,7 @@ pub struct Manifest {
 
 /// One line of the change log.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Entry {
     pub seq: u64,
     /// Seconds since 1970.
@@ -182,6 +221,10 @@ pub struct Entry {
     pub args: Value,
     /// done, declined, expired, or a refusal's code.
     pub outcome: String,
+    /// A refusal's `user_detail`, for the app's own screen. Only here: it's
+    /// never in the log file, in `changes` or in an answer.
+    #[serde(skip)]
+    pub user_detail: Option<String>,
 }
 
 struct Item {
@@ -201,14 +244,18 @@ struct Inner {
     /// Calls on their way to an answer (id, client): running, or a question
     /// that was just settled. A ticket is always findable somewhere.
     running: Vec<(u64, String)>,
+    /// Calls the app has, until it says how they ended.
+    with_app: HashMap<u64, Item>,
     results: HashMap<u64, (String, Reply, Instant)>,
     events: VecDeque<(u64, String, Value)>,
     event_seq: u64,
+    /// Where `event_seq` started in this run.
+    event_first: u64,
     log: VecDeque<Entry>,
     log_seq: u64,
 }
 
-type Redact = dyn Fn(Value) -> Value + Send + Sync;
+type Redact = dyn Fn(Value, Leaving) -> Value + Send + Sync;
 
 /// The commands of a running app. Shared between its thread and the servers.
 pub struct Surface {
@@ -248,7 +295,7 @@ impl Builder {
 
     /// Sees every value on its way out: answers, state, events and the change
     /// log. Return what may be seen.
-    pub fn redact(mut self, f: impl Fn(Value) -> Value + Send + Sync + 'static) -> Builder {
+    pub fn redact(mut self, f: impl Fn(Value, Leaving) -> Value + Send + Sync + 'static) -> Builder {
         self.redact = Box::new(f);
         self
     }
@@ -266,7 +313,12 @@ impl Builder {
         if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
             panic!("two commands are called {:?}", w[0]);
         }
-        Arc::new(Surface { manifest: self.manifest, inner: Mutex::default(), changed: Condvar::new(), wake: self.wake, redact: self.redact, log_file: self.log_file })
+        // Both keep growing across restarts, so a ticket or an event number
+        // from an earlier run is never taken for one of this run. In
+        // microseconds, which fits a JSON number for the next two centuries.
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+        let inner = Mutex::new(Inner { next: start, event_seq: start, event_first: start, ..Inner::default() });
+        Arc::new(Surface { manifest: self.manifest, inner, changed: Condvar::new(), wake: self.wake, redact: self.redact, log_file: self.log_file })
     }
 }
 
@@ -280,7 +332,7 @@ impl Surface {
         Builder {
             manifest: Manifest { app: app.into(), version: version.into(), surface: 1, about: about.into(), commands: built_in, events: Vec::new() },
             wake: Box::new(|| {}),
-            redact: Box::new(|v| v),
+            redact: Box::new(|v, _| v),
             log_file: None,
         }
     }
@@ -294,16 +346,17 @@ impl Surface {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run a command for `client`, waiting up to `wait` for the answer.
+    /// Run a command for `client`, waiting up to `wait` for the answer. Not
+    /// for the app's own thread: `poll` can't run there while this waits.
     pub fn call(&self, client: &Client, command: &str, args: Map<String, Value>, dry_run: bool, wait: Duration) -> Reply {
         let Some(c) = self.manifest.commands.iter().find(|c| c.name == command) else {
             return Reply::refused("unknown_command", "There is no such command; see the manifest.");
         };
-        let call = Call { client: client.name.clone(), command: c.name.clone(), args, dry_run };
+        let mut call = Call { id: 0, client: client.name.clone(), command: c.name.clone(), args, dry_run };
         let refuse = |code: &str, text: String| {
             // Arguments that don't fit aren't worth keeping.
             let args = if c.check(&call.args).is_ok() { Value::Object(call.args.clone()) } else { Value::Null };
-            self.write_down(&call.client, &call.command, args, code);
+            self.write_down(&call.client, &call.command, args, code, None);
             Reply::refused(code, text)
         };
         if c.level == Level::UserOnly {
@@ -323,11 +376,12 @@ impl Surface {
         }
         let id = {
             let mut i = self.lock();
-            if i.queue.len() >= MAX_QUEUE {
+            if i.queue.len() >= MAX_QUEUE || i.queue.iter().filter(|q| q.call.client == client.name).count() >= MAX_QUEUE_PER_CLIENT {
                 return Reply::refused("busy", "The app has too many calls waiting.");
             }
             i.next += 1;
             let id = i.next;
+            call.id = id;
             i.queue.push_back(Item { id, call, level: c.level, approved: false, asked: Instant::now(), detail: None });
             id
         };
@@ -335,13 +389,14 @@ impl Surface {
         self.result(client, id, wait)
     }
 
-    /// The answer to an earlier call that was still waiting.
+    /// The answer to an earlier call that was still waiting. It can be read
+    /// again for a while, in case it got lost on the way.
     pub fn result(&self, client: &Client, ticket: u64, wait: Duration) -> Reply {
         let until = Instant::now() + wait.min(MAX_WAIT);
         let mut i = self.lock();
         loop {
-            if i.results.get(&ticket).is_some_and(|r| r.0 == client.name) {
-                return i.results.remove(&ticket).unwrap().1;
+            if let Some(r) = i.results.get(&ticket).filter(|r| r.0 == client.name) {
+                return r.1.clone();
             }
             let mine = |v: &Item| v.id == ticket && v.call.client == client.name;
             let for_user = i.asks.iter().any(mine);
@@ -369,62 +424,113 @@ impl Surface {
                 i.running.push((item.id, item.call.client.clone()));
                 item
             };
-            let reply = if item.call.command == "state" {
-                Reply::Done(host.state())
-            } else {
-                // Checked again after the person said yes: things may have changed.
-                let verdict = match host.check(&item.call) {
-                    Verdict::Allow if item.level == Level::Destructive => Verdict::Ask(None),
-                    v => v,
-                };
-                match verdict {
-                    Verdict::Refuse(r) => Reply::refused(r.code, r.agent_text),
-                    // A dry run changes nothing, so there's nothing to ask.
-                    Verdict::Ask(detail) if !item.approved && !item.call.dry_run => {
-                        let mut i = self.lock();
-                        if i.asks.iter().filter(|a| a.call.client == item.call.client).count() < MAX_ASKS_PER_CLIENT {
-                            item.asked = Instant::now();
-                            item.detail = detail;
-                            i.running.retain(|r| r.0 != item.id);
-                            i.asks.push(item);
-                            drop(i);
-                            self.changed.notify_all();
-                            continue;
-                        }
-                        Reply::refused("too_many_questions", "The user already has questions from you to answer.")
-                    }
-                    _ => match host.run(&item.call) {
-                        Ok(v) => Reply::Done(v),
-                        Err(r) => Reply::refused(r.code, r.agent_text),
-                    },
-                }
+            let mut unanswered = Unanswered { surface: self, id: item.id, on: true };
+            // Checked again after the person said yes: things may have changed.
+            let verdict = match host.check(&item.call) {
+                Verdict::Allow if item.level == Level::Destructive && !item.approved => Verdict::Ask(None),
+                v => v,
             };
-            self.finish(item, reply);
+            match verdict {
+                Verdict::Refuse(r) => {
+                    self.refuse(item, r);
+                    continue;
+                }
+                // The yes was to what the person saw. A dry run changes
+                // nothing, so there's nothing to ask.
+                Verdict::Ask(detail) if !item.call.dry_run && !(item.approved && item.detail == detail) => {
+                    let mut i = self.lock();
+                    if i.asks.iter().filter(|a| a.call.client == item.call.client).count() < MAX_ASKS_PER_CLIENT {
+                        item.asked = Instant::now();
+                        item.approved = false;
+                        item.detail = detail;
+                        i.running.retain(|r| r.0 != item.id);
+                        i.asks.push(item);
+                        drop(i);
+                        self.changed.notify_all();
+                        continue;
+                    }
+                    drop(i);
+                    self.finish(item, Reply::refused("too_many_questions", "The user already has questions from you to answer."), None);
+                    continue;
+                }
+                _ => {}
+            }
+            let call = item.call.clone();
+            // Before it runs: a quick worker may be done before `run` returns.
+            self.lock().with_app.insert(call.id, item);
+            let ran = if call.command == "state" { Ok(Ran::Done(host.state())) } else { host.run(&call) };
+            match ran {
+                Ok(Ran::Later) => unanswered.on = false,
+                Ok(Ran::Done(v)) => drop(self.complete(call.id, Ok(v))),
+                Err(r) => drop(self.complete(call.id, Err(r))),
+            }
         }
     }
 
-    fn finish(&self, item: Item, reply: Reply) {
-        if item.level > Level::Read && !item.call.dry_run {
-            self.note(&item.call, match &reply {
+    /// How a call ended that `run` answered with [`Ran::Later`]; from any
+    /// thread. False if nothing was waiting for it.
+    pub fn complete(&self, id: u64, how: Result<Value, Refusal>) -> bool {
+        let Some(item) = self.lock().with_app.remove(&id) else { return false };
+        match how {
+            Ok(v) => self.finish(item, Reply::Done(v), None),
+            Err(r) => self.refuse(item, r),
+        }
+        true
+    }
+
+    fn refuse(&self, item: Item, r: Refusal) {
+        self.finish(item, Reply::refused(r.code, r.agent_text), r.user_detail);
+    }
+
+    fn finish(&self, item: Item, reply: Reply, user_detail: Option<String>) {
+        let _unanswered = Unanswered { surface: self, id: item.id, on: true };
+        if user_detail.is_some() || (item.level > Level::Read && !item.call.dry_run) {
+            let outcome = match &reply {
                 Reply::Refused { code, .. } => code,
                 _ => "done",
-            });
+            };
+            self.write_down(&item.call.client, &item.call.command, Value::Object(item.call.args.clone()), outcome, user_detail);
         }
         let reply = match reply {
-            Reply::Done(v) => Reply::Done((self.redact)(v)),
+            Reply::Done(v) => Reply::Done((self.redact)(v, Leaving::Answer { client: &item.call.client, command: &item.call.command })),
             r => r,
         };
+        self.settle(item.id, item.call.client, reply);
+    }
+
+    fn settle(&self, id: u64, client: String, reply: Reply) {
         let mut i = self.lock();
-        i.running.retain(|r| r.0 != item.id);
+        i.running.retain(|r| r.0 != id);
+        i.with_app.remove(&id);
         i.results.retain(|_, r| r.2.elapsed() < KEEP_RESULTS);
-        if i.results.len() >= MAX_RESULTS {
-            if let Some(old) = i.results.keys().min().copied() {
+        // Each client has its own room, so none can push out another's.
+        if i.results.values().filter(|r| r.0 == client).count() >= MAX_RESULTS_PER_CLIENT {
+            if let Some(old) = i.results.iter().filter(|r| r.1 .0 == client).min_by_key(|r| r.1 .2).map(|r| *r.0) {
                 i.results.remove(&old);
             }
         }
-        i.results.insert(item.id, (item.call.client, reply, Instant::now()));
+        i.results.insert(id, (client, reply, Instant::now()));
         drop(i);
         self.changed.notify_all();
+    }
+
+    /// Forget a client's answers, and refuse what it still has waiting: it
+    /// isn't allowed any more, or its name now belongs to another one.
+    pub fn drop_client(&self, name: &str) {
+        let items: Vec<Item> = {
+            let mut i = self.lock();
+            i.results.retain(|_, r| r.0 != name);
+            let (mut gone, asks): (Vec<Item>, Vec<Item>) = std::mem::take(&mut i.asks).into_iter().partition(|a| a.call.client == name);
+            i.asks = asks;
+            let (queued, queue): (Vec<Item>, Vec<Item>) = std::mem::take(&mut i.queue).into_iter().partition(|a| a.call.client == name);
+            i.queue = queue.into();
+            gone.extend(queued);
+            i.running.extend(gone.iter().map(|a| (a.id, a.call.client.clone())));
+            gone
+        };
+        for item in items {
+            self.finish(item, Reply::refused("not_allowed", "This client isn't allowed to do that."), None);
+        }
     }
 
     fn expire(&self) {
@@ -436,7 +542,7 @@ impl Surface {
             old
         };
         for item in old {
-            self.finish(item, Reply::refused("expired", "The user didn't answer in time."));
+            self.finish(item, Reply::refused("expired", "The user didn't answer in time."), None);
         }
     }
 
@@ -447,11 +553,11 @@ impl Surface {
     }
 
     /// The person's answer. Only the app can give it: no command, endpoint or
-    /// tool leads here.
-    pub fn answer(&self, id: u64, yes: bool) {
+    /// tool leads here. False if the question was no longer open.
+    pub fn answer(&self, id: u64, yes: bool) -> bool {
         let item = {
             let mut i = self.lock();
-            let Some(at) = i.asks.iter().position(|a| a.id == id) else { return };
+            let Some(at) = i.asks.iter().position(|a| a.id == id) else { return false };
             let mut item = i.asks.remove(at);
             if yes {
                 item.approved = true;
@@ -463,15 +569,16 @@ impl Surface {
             }
         };
         match item {
-            Some(item) => self.finish(item, Reply::refused("declined", "The user said no.")),
+            Some(item) => self.finish(item, Reply::refused("declined", "The user said no."), None),
             None => (self.wake)(),
         }
+        true
     }
 
     /// Tell whoever is listening that something happened.
     pub fn emit(&self, name: &str, data: Value) {
         debug_assert!(self.manifest.events.iter().any(|e| e.name == name), "event {name:?} isn't declared");
-        let data = (self.redact)(data);
+        let data = (self.redact)(data, Leaving::Event { name });
         let mut i = self.lock();
         i.event_seq += 1;
         let seq = i.event_seq;
@@ -484,16 +591,20 @@ impl Surface {
     }
 
     /// Events after `since` (none = from now on), waiting up to `wait` for the
-    /// first. Pass `next` back as `since`.
+    /// first. Pass `next` back as `since`. `missed`: some are gone, or `since`
+    /// is from before the app restarted; read the state again.
     pub fn events(&self, since: Option<u64>, wait: Duration) -> Value {
         let until = Instant::now() + wait.min(MAX_WAIT);
         let mut i = self.lock();
         let since = since.unwrap_or(i.event_seq);
+        // A number this run never gave out.
+        let other_run = since < i.event_first || since > i.event_seq;
+        let since = if other_run { i.event_first } else { since };
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            if i.event_seq > since || left.is_zero() {
+            if other_run || i.event_seq > since || left.is_zero() {
                 let events: Vec<Value> = i.events.iter().filter(|e| e.0 > since).map(|(s, n, d)| json!({"seq": s, "event": n, "data": d})).collect();
-                let missed = i.events.front().is_some_and(|e| e.0 > since + 1);
+                let missed = other_run || i.events.front().is_some_and(|e| e.0 > since + 1);
                 return json!({"events": events, "next": i.event_seq, "missed": missed});
             }
             i = self.changed.wait_timeout(i, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -502,22 +613,30 @@ impl Surface {
 
     /// Write down something the person did, so the log tells the whole story.
     pub fn user_did(&self, command: &str, args: Value) {
-        self.write_down("user", command, args, "done");
+        self.write_down("user", command, args, "done", None);
     }
 
-    fn note(&self, call: &Call, outcome: &str) {
-        self.write_down(&call.client, &call.command, Value::Object(call.args.clone()), outcome);
-    }
-
-    fn write_down(&self, actor: &str, command: &str, args: Value, outcome: &str) {
-        let args = (self.redact)(args);
+    fn write_down(&self, actor: &str, command: &str, args: Value, outcome: &str, user_detail: Option<String>) {
+        // Redacted first: a secret cut short might not be recognised.
+        let args = shorten((self.redact)(args, Leaving::Change { command }));
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut i = self.lock();
+        // A client that keeps being refused can't push out what happened.
+        if !matches!(outcome, "done" | "declined" | "expired") {
+            if let Some(e) = i.log.iter_mut().rev().take(50).find(|e| e.actor == actor && e.command == command && e.outcome == outcome) {
+                e.user_detail = user_detail.or(e.user_detail.take());
+                return;
+            }
+        }
         i.log_seq += 1;
-        let e = Entry { seq: i.log_seq, time, actor: actor.into(), command: command.into(), args, outcome: outcome.into() };
+        let e = Entry { seq: i.log_seq, time, actor: actor.into(), command: command.into(), args, outcome: outcome.into(), user_detail };
         // Under the lock, so lines stay whole and in order.
         if let Some(p) = &self.log_file {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let mut o = std::fs::OpenOptions::new();
+            o.create(true).append(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            if let Ok(mut f) = o.open(p) {
                 let _ = writeln!(f, "{}", serde_json::to_string(&e).unwrap_or_default());
             }
         }
@@ -533,6 +652,43 @@ impl Surface {
 
     fn changes(&self, limit: usize) -> Value {
         json!(self.lock().log.iter().rev().take(limit).collect::<Vec<_>>())
+    }
+}
+
+/// Gives a call that nobody answered an answer: the app's code panicked, and
+/// the client shouldn't wait for ever.
+struct Unanswered<'a> {
+    surface: &'a Surface,
+    id: u64,
+    on: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.on {
+            return;
+        }
+        let client = self.surface.lock().running.iter().find(|r| r.0 == self.id).map(|r| r.1.clone());
+        if let Some(c) = client {
+            self.surface.settle(self.id, c, Reply::refused("failed", "Something went wrong in the app. It may have been done in part: look at the state first."));
+        }
+    }
+}
+
+/// Keep a log line readable, and small.
+fn shorten(v: Value) -> Value {
+    match v {
+        Value::String(s) if s.chars().count() > 300 => json!(s.chars().take(300).chain(['…']).collect::<String>()),
+        Value::Array(l) => {
+            let more = l.len().saturating_sub(20);
+            let mut l: Vec<Value> = l.into_iter().take(20).map(shorten).collect();
+            if more > 0 {
+                l.push(json!(format!("… and {more} more")));
+            }
+            Value::Array(l)
+        }
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, shorten(v))).collect()),
+        v => v,
     }
 }
 
